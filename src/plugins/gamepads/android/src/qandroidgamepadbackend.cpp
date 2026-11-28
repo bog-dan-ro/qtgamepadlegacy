@@ -117,8 +117,10 @@ namespace {
             if (QtAndroidPrivate::androidSdkVersion() >= 12) {
                 axisMap[motionField("AXIS_X")].gamepadAxis = QGamepadManager::AxisLeftX;
                 axisMap[motionField("AXIS_Y")].gamepadAxis = QGamepadManager::AxisLeftY;
-                axisMap[motionField("AXIS_HAT_X")].gamepadAxis = QGamepadManager::AxisLeftX;
-                axisMap[motionField("AXIS_HAT_Y")].gamepadAxis = QGamepadManager::AxisLeftY;
+                axisMap[hatX].gamepadMinButton = QGamepadManager::ButtonLeft;
+                axisMap[hatX].gamepadMaxButton = QGamepadManager::ButtonRight;
+                axisMap[hatY].gamepadMinButton = QGamepadManager::ButtonUp;
+                axisMap[hatY].gamepadMaxButton = QGamepadManager::ButtonDown;
                 axisMap[motionField("AXIS_Z")].gamepadAxis = QGamepadManager::AxisRightX;
                 axisMap[motionField("AXIS_RZ")].gamepadAxis = QGamepadManager::AxisRightY;
                 {
@@ -144,8 +146,8 @@ namespace {
                 for (int i = 1; i < 16; ++i)
                     allAndroidAxes.push_back(motionField(QByteArray("AXIS_GENERIC_").append(QByteArray::number(i)).constData()));
 
-                allAndroidAxes.push_back(motionField("AXIS_HAT_X"));
-                allAndroidAxes.push_back(motionField("AXIS_HAT_Y"));
+                allAndroidAxes.push_back(hatX);
+                allAndroidAxes.push_back(hatY);
                 allAndroidAxes.push_back(motionField("AXIS_LTRIGGER"));
                 allAndroidAxes.push_back(motionField("AXIS_RTRIGGER"));
                 allAndroidAxes.push_back(motionField("AXIS_RUDDER"));
@@ -155,7 +157,7 @@ namespace {
 
             if (QtAndroidPrivate::androidSdkVersion() >= 12) {
                 acceptedSources.push_back(inputDeviceField("SOURCE_GAMEPAD"));
-                acceptedSources.push_back(inputDeviceField("SOURCE_CLASS_JOYSTICK"));
+                acceptedSources.push_back(joystickSource);
                 if (QtAndroidPrivate::androidSdkVersion() >= 21) {
                     acceptedSources.push_back(inputDeviceField("SOURCE_HDMI"));
                 }
@@ -171,6 +173,10 @@ namespace {
         std::vector<int> acceptedSources;
         std::vector<int> allAndroidAxes;
         int ACTION_DOWN, ACTION_MULTIPLE, ACTION_UP, FLAG_LONG_PRESS;
+        const int joystickSource = inputDeviceField("SOURCE_CLASS_JOYSTICK");
+        const int motionMove = motionField("ACTION_MOVE");
+        const int hatX = motionField("AXIS_HAT_X");
+        const int hatY = motionField("AXIS_HAT_Y");
     };
 
     void onInputDeviceAdded(JNIEnv *, jclass, jlong qtNativePtr, int deviceId)
@@ -277,8 +283,21 @@ void QAndroidGamepadBackend::addDevice(int deviceId)
                 deviceInfo.needsConfigure = false;
 
                 QVariantMap data = settings.toMap()[AXES_KEY].toMap();
-                for (QVariantMap::const_iterator it = data.begin(); it != data.end(); ++it)
-                    deviceInfo.axisMap[it.key().toInt()].restoreSavedData(it.value().toMap());
+                for (auto it = data.cbegin(); it != data.cend(); ++it) {
+                    const int axis = it.key().toInt();
+                    Mapping::AndroidAxisInfo saved;
+                    saved.restoreSavedData(it.value().toMap());
+                    // Older versions saved the default hat as a duplicate left stick axis.
+                    if (saved.gamepadMinButton == QGamepadManager::ButtonInvalid
+                        && saved.gamepadMaxButton == QGamepadManager::ButtonInvalid
+                        && ((axis == g_defaultMapping()->hatX
+                             && saved.gamepadAxis == QGamepadManager::AxisLeftX)
+                            || (axis == g_defaultMapping()->hatY
+                                && saved.gamepadAxis == QGamepadManager::AxisLeftY))) {
+                        continue;
+                    }
+                    deviceInfo.axisMap[axis] = saved;
+                }
 
                 data = settings.toMap()[BUTTONS_KEY].toMap();
                 for (QVariantMap::const_iterator it = data.begin(); it != data.end(); ++it)
@@ -443,6 +462,12 @@ bool QAndroidGamepadBackend::handleGenericMotionEvent(jobject event)
     Q_ASSERT(QtAndroidPrivate::androidSdkVersion() >= 12);
 
     QJniObject ev(event);
+    const auto *defaults = g_defaultMapping();
+    if (!(ev.callMethod<jint>("getSource", "()I") & defaults->joystickSource)
+        || ev.callMethod<jint>("getActionMasked", "()I") != defaults->motionMove) {
+        return false;
+    }
+
     QMutexLocker lock(&m_mutex);
     const int deviceId = ev.callMethod<jint>("getDeviceId", "()I");
     const auto deviceIt = m_devices.find(deviceId);
@@ -462,10 +487,9 @@ bool QAndroidGamepadBackend::handleGenericMotionEvent(jobject event)
             }
         }
 
-        if (!lastValue || lastAxis == -1)
-            return false;
-
-        if (deviceMap.calibrateAxis != QGamepadManager::AxisInvalid) {
+        const bool hat = lastAxis == defaults->hatX || lastAxis == defaults->hatY;
+        const bool calibrateButton = deviceMap.calibrateButton != QGamepadManager::ButtonInvalid;
+        if (lastAxis != -1 && !hat && deviceMap.calibrateAxis != QGamepadManager::AxisInvalid) {
             deviceMap.axisMap[lastAxis].gamepadAxis = deviceMap.calibrateAxis;
             auto axis = deviceMap.calibrateAxis;
             deviceMap.calibrateAxis = QGamepadManager::AxisInvalid;
@@ -473,23 +497,21 @@ bool QAndroidGamepadBackend::handleGenericMotionEvent(jobject event)
             FunctionEvent::runOnQtThread(this, [this, deviceId, axis]{
                 emit axisConfigured(deviceId, axis);
             });
-        } else if (deviceMap.calibrateButton != QGamepadManager::ButtonInvalid &&
-                   deviceMap.calibrateButton != QGamepadManager::ButtonUp &&
-                   deviceMap.calibrateButton != QGamepadManager::ButtonDown &&
-                   deviceMap.calibrateButton != QGamepadManager::ButtonLeft &&
-                   deviceMap.calibrateButton != QGamepadManager::ButtonRight) {
+        } else if (lastAxis != -1 && calibrateButton
+                   && (hat || deviceMap.calibrateButton < QGamepadManager::ButtonUp
+                       || deviceMap.calibrateButton > QGamepadManager::ButtonLeft)) {
             auto &axis = deviceMap.axisMap[lastAxis];
             axis.gamepadAxis = QGamepadManager::AxisInvalid;
             setAxisInfo(ev, lastAxis, axis);
             bool save = false;
             if (lastValue == axis.minValue) {
                 axis.gamepadMinButton = deviceMap.calibrateButton;
-                if (axis.gamepadMaxButton == QGamepadManager::ButtonInvalid)
+                if (!hat && axis.gamepadMaxButton == QGamepadManager::ButtonInvalid)
                     axis.gamepadMaxButton = deviceMap.calibrateButton;
                 save = true;
             } else if (lastValue == axis.maxValue) {
                 axis.gamepadMaxButton = deviceMap.calibrateButton;
-                if (axis.gamepadMinButton == QGamepadManager::ButtonInvalid)
+                if (!hat && axis.gamepadMinButton == QGamepadManager::ButtonInvalid)
                     axis.gamepadMinButton = deviceMap.calibrateButton;
                 save = true;
             }
@@ -514,16 +536,19 @@ bool QAndroidGamepadBackend::handleGenericMotionEvent(jobject event)
             if (axisInfo.gamepadAxis != QGamepadManager::AxisInvalid) {
                 axisValues.push_back(GamepadAxisValue(axisInfo.gamepadAxis, axisInfo.lastValue));
             } else {
-                if (axisInfo.lastValue < 0) {
-                    buttonValues.push_back(GamepadButtonValue(axisInfo.gamepadMinButton, axisInfo.lastValue));
-                    axisInfo.gamepadLastButton = axisInfo.gamepadMinButton;
-                } else if (axisInfo.lastValue > 0) {
-                    buttonValues.push_back(GamepadButtonValue(axisInfo.gamepadMaxButton, axisInfo.lastValue));
-                    axisInfo.gamepadLastButton = axisInfo.gamepadMaxButton;
-                } else {
-                    buttonValues.push_back(GamepadButtonValue(axisInfo.gamepadLastButton, 0.0));
-                    axisInfo.gamepadLastButton = QGamepadManager::ButtonInvalid;
+                auto button = QGamepadManager::ButtonInvalid;
+                if (axisInfo.lastValue < 0)
+                    button = axisInfo.gamepadMinButton;
+                else if (axisInfo.lastValue > 0)
+                    button = axisInfo.gamepadMaxButton;
+
+                if (axisInfo.gamepadLastButton != QGamepadManager::ButtonInvalid
+                    && axisInfo.gamepadLastButton != button) {
+                    buttonValues.emplace_back(axisInfo.gamepadLastButton, 0.0);
                 }
+                if (button != QGamepadManager::ButtonInvalid)
+                    buttonValues.emplace_back(button, qAbs(axisInfo.lastValue));
+                axisInfo.gamepadLastButton = button;
             }
         }
     };
@@ -557,7 +582,8 @@ bool QAndroidGamepadBackend::handleGenericMotionEvent(jobject event)
         });
     }
 
-    return false;
+    // Android synthesizes D-pad keys from unhandled joystick motion.
+    return true;
 }
 
 bool QAndroidGamepadBackend::start()

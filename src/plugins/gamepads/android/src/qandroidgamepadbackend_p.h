@@ -96,7 +96,7 @@ public:
                 if (qAbs(value) <= flatArea)
                     value = 0;
 
-                if (qAbs(qAbs(value) - qAbs(lastValue)) <= fuzz)
+                if (qAbs(value - lastValue) <= fuzz)
                     return false;
 
                 lastValue = value;
