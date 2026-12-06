@@ -36,16 +36,15 @@
 
 package org.qtproject.qt.android.gamepad;
 
-import android.app.Activity;
 import android.content.Context;
 import android.hardware.input.InputManager;
 import android.os.Handler;
+import android.os.Looper;
 
 
 public class QtGamepad {
     private long m_nativePtr = 0;
     private InputManager m_manager;
-    Activity m_activity;
     private InputManager.InputDeviceListener m_listener = new InputManager.InputDeviceListener() {
         @Override
         public void onInputDeviceAdded(int i) {
@@ -71,9 +70,8 @@ public class QtGamepad {
 
     QtGamepad(Context context)
     {
-        Activity activity = (Activity) context;
-        m_manager = (InputManager) activity.getSystemService(Context.INPUT_SERVICE);
-        m_activity = activity;
+        // Any context has the input service: Qt's context can also be a Service.
+        m_manager = (InputManager) context.getSystemService(Context.INPUT_SERVICE);
     }
 
     public void register(long nativePtr)
@@ -81,16 +79,13 @@ public class QtGamepad {
         synchronized (this) {
             if (m_manager != null) {
                 m_nativePtr = nativePtr;
-                m_activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            m_manager.registerInputDeviceListener(m_listener, new Handler());
-                        } catch (Exception e) {
-                            e.printStackTrace();
-                        }
-                    }
-                });
+                try {
+                    // The listener runs on the main thread, like the input events.
+                    m_manager.registerInputDeviceListener(m_listener,
+                                                          new Handler(Looper.getMainLooper()));
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
             }
         }
     }

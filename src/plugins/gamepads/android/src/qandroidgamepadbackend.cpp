@@ -174,6 +174,7 @@ namespace {
         std::vector<int> allAndroidAxes;
         int ACTION_DOWN, ACTION_MULTIPLE, ACTION_UP, FLAG_LONG_PRESS;
         const int joystickSource = inputDeviceField("SOURCE_CLASS_JOYSTICK");
+        const int gamepadSource = inputDeviceField("SOURCE_GAMEPAD");
         const int motionMove = motionField("ACTION_MOVE");
         const int hatX = motionField("AXIS_HAT_X");
         const int hatY = motionField("AXIS_HAT_Y");
@@ -258,11 +259,20 @@ QAndroidGamepadBackend::~QAndroidGamepadBackend()
 
 void QAndroidGamepadBackend::addDevice(int deviceId)
 {
-    if (deviceId == -1)
-        return;
-
     QMutexLocker lock(&m_mutex);
+    addDeviceLocked(deviceId);
+}
+
+bool QAndroidGamepadBackend::addDeviceLocked(int deviceId)
+{
+    if (deviceId == -1)
+        return false;
+    if (m_devices.contains(deviceId))
+        return true;
+
     QJniObject inputDevice = QJniObject::callStaticObjectMethod(inputDeviceClass, "getDevice", "(I)Landroid/view/InputDevice;", deviceId);
+    if (!inputDevice.isValid())
+        return false;
     int sources = inputDevice.callMethod<jint>("getSources", "()I");
     bool acceptable = false;
     for (int source : g_defaultMapping()->acceptedSources) {
@@ -308,12 +318,14 @@ void QAndroidGamepadBackend::addDevice(int deviceId)
             emit gamepadAdded(deviceId);
         });
     }
+    return acceptable;
 }
 
 void QAndroidGamepadBackend::updateDevice(int deviceId)
 {
-    Q_UNUSED(deviceId);
-    //QMutexLocker lock(&m_mutex);
+    // A device can be announced before its configuration (and its sources) are complete.
+    QMutexLocker lock(&m_mutex);
+    addDeviceLocked(deviceId);
 }
 
 void QAndroidGamepadBackend::removeDevice(int deviceId)
@@ -397,9 +409,18 @@ bool QAndroidGamepadBackend::handleKeyEvent(jobject event)
     QJniObject ev(event);
     QMutexLocker lock(&m_mutex);
     const int deviceId = ev.callMethod<jint>("getDeviceId", "()I");
-    const auto deviceIt = m_devices.find(deviceId);
-    if (deviceIt == m_devices.end())
-        return false;
+    auto deviceIt = m_devices.find(deviceId);
+    if (deviceIt == m_devices.end()) {
+        // A gamepad's first button can come before (or instead of) its hotplug notification.
+        const int source = ev.callMethod<jint>("getSource", "()I");
+        const int gamepadSource = g_defaultMapping()->gamepadSource;
+        if (((source & gamepadSource) != gamepadSource
+             && !(source & g_defaultMapping()->joystickSource))
+            || !addDeviceLocked(deviceId)) {
+            return false;
+        }
+        deviceIt = m_devices.find(deviceId);
+    }
 
     const int action = ev.callMethod<jint>("getAction", "()I");
     if (action != g_defaultMapping()->ACTION_DOWN &&
@@ -470,9 +491,13 @@ bool QAndroidGamepadBackend::handleGenericMotionEvent(jobject event)
 
     QMutexLocker lock(&m_mutex);
     const int deviceId = ev.callMethod<jint>("getDeviceId", "()I");
-    const auto deviceIt = m_devices.find(deviceId);
-    if (deviceIt == m_devices.end())
-        return false;
+    auto deviceIt = m_devices.find(deviceId);
+    if (deviceIt == m_devices.end()) {
+        // A joystick event: its device may have been missed when it was connected.
+        if (!addDeviceLocked(deviceId))
+            return false;
+        deviceIt = m_devices.find(deviceId);
+    }
 
     auto &deviceMap = deviceIt.value();
     if (deviceMap.calibrateAxis != QGamepadManager::AxisInvalid ||

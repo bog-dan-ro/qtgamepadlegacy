@@ -123,6 +123,8 @@ public:
     };
 
 private:
+    // m_mutex is held: true if the device is (now) a known gamepad.
+    bool addDeviceLocked(int deviceId);
     void saveData(const Mapping &deviceInfo);
 
 private:
