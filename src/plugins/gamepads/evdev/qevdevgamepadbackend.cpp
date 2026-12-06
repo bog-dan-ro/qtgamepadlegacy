@@ -38,6 +38,8 @@
 QT_WARNING_DISABLE_GCC("-Wmaybe-uninitialized") // GCC warnings don't make sense, so disable
 
 #include "qevdevgamepadbackend_p.h"
+#include <QtCore/QDir>
+#include <QtCore/QFile>
 #include <QtCore/QSocketNotifier>
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QVariant>
@@ -63,6 +65,82 @@ Q_LOGGING_CATEGORY(lcEGB, "qt.gamepad")
 #ifndef BTN_TRIGGER_HAPPY4
 # define BTN_TRIGGER_HAPPY4 0x2c3
 #endif
+#ifndef BTN_TRIGGER_HAPPY40
+# define BTN_TRIGGER_HAPPY40 0x2e7
+#endif
+#ifndef INPUT_PROP_ACCELEROMETER
+# define INPUT_PROP_ACCELEROMETER 0x06
+#endif
+
+namespace {
+constexpr int bitsPerLong = sizeof(unsigned long) * 8;
+using Bits = QList<unsigned long>;
+
+bool testBit(const Bits &bits, int bit)
+{
+    const qsizetype word = bit / bitsPerLong;
+    return word < bits.size() && (bits[word] >> (bit % bitsPerLong)) & 1;
+}
+
+// Qt's discovery takes any device with enough axes for a joystick, like the motion sensors
+// of the DualShock 4 and DualSense, which share the gamepad's id. Like Android, a gamepad
+// needs joystick or gamepad buttons: accelerometers and tablets don't have them.
+bool isGamepad(const Bits &properties, const Bits &keys)
+{
+    if (testBit(properties, INPUT_PROP_ACCELEROMETER))
+        return false;
+    for (int key = BTN_JOYSTICK; key < BTN_DIGI; ++key) {
+        if (testBit(keys, key))
+            return true;
+    }
+    for (int key = BTN_TRIGGER_HAPPY1; key <= BTN_TRIGGER_HAPPY40; ++key) {
+        if (testBit(keys, key))
+            return true;
+    }
+    return false;
+}
+
+bool isGamepad(int fd)
+{
+    Bits properties(INPUT_PROP_MAX / bitsPerLong + 1);
+    Bits keys(KEY_MAX / bitsPerLong + 1);
+    if (ioctl(fd, EVIOCGPROP(properties.size() * sizeof(unsigned long)), properties.data()) < 0)
+        properties.fill(0);
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, keys.size() * sizeof(unsigned long)), keys.data()) < 0)
+        return false;
+    return isGamepad(properties, keys);
+}
+
+// A capability bitmap from sysfs: hexadecimal longs, the most significant first.
+Bits sysfsBits(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    const QList<QByteArray> words = file.readAll().simplified().split(' ');
+    Bits bits;
+    for (auto it = words.crbegin(); it != words.crend(); ++it)
+        bits.append(it->toULong(nullptr, 16));
+    return bits;
+}
+
+// sysfs tells the gamepads apart without opening every input device, which can take tens
+// of milliseconds each (an audio jack's wakes its codec).
+QStringList gamepadNodes()
+{
+    QStringList gamepads;
+    const QDir nodes(QStringLiteral("/dev/input"));
+    const QStringList events = nodes.entryList({ QStringLiteral("event*") }, QDir::System);
+    for (const QString &node : events) {
+        const QString device = QStringLiteral("/sys/class/input/") + node + QStringLiteral("/device/");
+        if (isGamepad(sysfsBits(device + QStringLiteral("properties")),
+                      sysfsBits(device + QStringLiteral("capabilities/key")))) {
+            gamepads.append(nodes.filePath(node));
+        }
+    }
+    return gamepads;
+}
+} // namespace
 
 QEvdevGamepadDevice::EvdevAxisInfo::EvdevAxisInfo()
     : QGamepadBackend::AxisInfo<int>(0, 1, QGamepadManager::AxisInvalid)
@@ -118,6 +196,7 @@ QVariantMap QEvdevGamepadDevice::EvdevAxisInfo::dataToSave() const
 
 QEvdevGamepadBackend::QEvdevGamepadBackend()
 {
+    connect(&m_scanTimer, &QTimer::timeout, this, &QEvdevGamepadBackend::scanDevices);
 }
 
 bool QEvdevGamepadBackend::start()
@@ -128,13 +207,16 @@ bool QEvdevGamepadBackend::start()
         qCDebug(lcEGB) << "Using device discovery";
         m_discovery = QDeviceDiscovery::create(QDeviceDiscovery::Device_Joystick, this);
         if (m_discovery) {
-            const QStringList devices = m_discovery->scanConnectedDevices();
+            const QStringList devices = gamepadNodes();
             for (const QString &devStr : devices) {
                 device = devStr.toUtf8();
                 m_devices.append(newDevice(device));
             }
             connect(m_discovery, SIGNAL(deviceDetected(QString)), this, SLOT(handleAddedDevice(QString)));
             connect(m_discovery, SIGNAL(deviceRemoved(QString)), this, SLOT(handleRemovedDevice(QString)));
+            // Qt reports the devices connected later only with udev, which Qt's own Linux
+            // binaries leave out and a Flatpak sandbox makes unreliable: look for them too.
+            m_scanTimer.start(1000);
         } else {
             qWarning("No device specified, set QT_GAMEPAD_DEVICE");
             return false;
@@ -198,12 +280,49 @@ bool QEvdevGamepadBackend::setCancelConfigureButton(int deviceId, QGamepadManage
 void QEvdevGamepadBackend::stop()
 {
     qCDebug(lcEGB) << "stop";
+    m_scanTimer.stop();
+    m_pendingDevices.clear();
     qDeleteAll(m_devices);
     m_devices.clear();
 }
 
+bool QEvdevGamepadBackend::hasDevice(const QByteArray &device) const
+{
+    for (const QEvdevGamepadDevice *known : m_devices) {
+        if (known->deviceName() == device)
+            return true;
+    }
+    return false;
+}
+
+void QEvdevGamepadBackend::scanDevices()
+{
+    const QStringList found = gamepadNodes();
+    QStringList pending;
+    for (const QString &device : found) {
+        if (hasDevice(device.toUtf8()))
+            continue;
+        // A new node can be opened once udev has set its permissions: on the next scan.
+        if (m_pendingDevices.contains(device))
+            handleAddedDevice(device);
+        else
+            pending.append(device);
+    }
+    m_pendingDevices = pending;
+
+    // Forget the devices that are gone, and those udev reported that aren't gamepads.
+    const auto devices = m_devices;
+    for (const QEvdevGamepadDevice *known : devices) {
+        const QString device = QString::fromUtf8(known->deviceName());
+        if (!found.contains(device))
+            handleRemovedDevice(device);
+    }
+}
+
 void QEvdevGamepadBackend::handleAddedDevice(const QString &device)
 {
+    if (hasDevice(device.toUtf8()))
+        return;
     // This does not imply that an actual controller is connected.
     // When connecting the wireless receiver 4 devices will show up right away.
     // Therefore gamepadAdded() will be emitted only later, when something is read.
@@ -316,6 +435,13 @@ bool QEvdevGamepadDevice::setCancelConfigureButton(QGamepadManager::GamepadButto
 bool QEvdevGamepadDevice::openDevice(const QByteArray &dev)
 {
     m_fd = QT_OPEN(dev.constData(), O_RDONLY | O_NDELAY, 0);
+
+    if (m_fd >= 0 && !isGamepad(m_fd)) {
+        qCDebug(lcEGB) << "Not a gamepad" << dev;
+        QT_CLOSE(m_fd);
+        m_fd = -1;
+        return false;
+    }
 
     if (m_fd >= 0) {
         m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);

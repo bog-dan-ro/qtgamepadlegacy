@@ -41,6 +41,8 @@
 #include <QtGamepadLegacy/private/qgamepadbackend_p.h>
 #include <QtCore/QHash>
 #include <QtCore/QList>
+#include <QtCore/QStringList>
+#include <QtCore/QTimer>
 
 struct input_event;
 
@@ -124,13 +126,18 @@ public:
 private slots:
     void handleAddedDevice(const QString &device);
     void handleRemovedDevice(const QString &device);
+    void scanDevices();
 
 private:
     QEvdevGamepadDevice *newDevice(const QByteArray &device);
     QEvdevGamepadDevice *device(int deviceId);
+    bool hasDevice(const QByteArray &device) const;
 
-    QDeviceDiscovery *m_discovery;
+    QDeviceDiscovery *m_discovery = nullptr;
     QList<QEvdevGamepadDevice *> m_devices;
+    QTimer m_scanTimer;
+    // Found by the last scan, opened if the next one finds them too.
+    QStringList m_pendingDevices;
 };
 
 QT_END_NAMESPACE
